@@ -81,10 +81,24 @@ func (n nomadVariables) ListVars(ctx context.Context, prefix string) ([]string, 
 	return paths, err
 }
 
+var errDispatchRejected = errors.New("dispatch rejected")
+
 func (n *nomadClient) Dispatch(ctx context.Context, job string, meta map[string]string) (string, error) {
-	resp, _, err := n.c.Jobs().Dispatch(job, meta, nil, "", n.w(ctx))
+	opts := n.w(ctx)
+	opts.IdempotencyToken = meta["runner_name"]
+	resp, _, err := n.c.Jobs().Dispatch(job, meta, nil, "", opts)
 	if err != nil {
+		var response api.UnexpectedResponseError
+		if errors.As(err, &response) {
+			switch response.StatusCode() {
+			case 400, 401, 403, 404, 422:
+				return "", fmt.Errorf("%w: %w", errDispatchRejected, err)
+			}
+		}
 		return "", err
+	}
+	if resp.DispatchedJobID == "" {
+		return "", errors.New("dispatch response missing child ID")
 	}
 	return resp.DispatchedJobID, nil
 }

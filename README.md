@@ -17,8 +17,9 @@ GitHub scale set API ──long poll──▶ narc ──dispatch──▶ Nomad
 
 - **One scale set per runner shape.** A workflow's `runs-on` picks a scale set by name, and each scale set dispatches one Nomad job. Constraints, resources, image and driver live in that job. JIT runners aren't bound to a job, so per-job placement from labels isn't possible.
 - **Demand.** For each scale set narc keeps `min(max, assigned jobs + warm)` runners alive. It never scales down: runners exit when their job is done, and warm runners wait for one.
-- **JIT config delivery.** By default narc writes the JIT config to the Nomad Variable `nomad/jobs/<runner job>/<runner name>` *before* dispatching, with meta `runner_name`. The runner job's template renders it into the VM's cloud-init seed. narc deletes the variable when the allocation ends, or if the dispatch fails. Not sooner: a restarted Nomad agent renders the task's templates again (see the runner job contract).
-- **No retries.** A JIT config is single-use, so runner jobs must not restart or reschedule. If an allocation ends before its runner completes a job (VM crash, failed boot, OOM kill), narc removes the runner registration from GitHub.
+- **JIT config delivery.** By default narc writes the JIT config to the Nomad Variable `nomad/jobs/<runner job>/<runner name>` *before* dispatching, with meta `runner_name`. The runner job's template renders it into the VM's cloud-init seed. narc deletes the variable when the allocation ends or Nomad rejects dispatch. Not sooner: a restarted Nomad agent renders the task's templates again (see the runner job contract).
+- **Dispatch recovery.** Refills require a live listener session. If the dispatch response is lost, the slot and JIT registration remain reserved. The controller checks the parent’s children on reconciliation. If the child is still absent after one minute and capacity is needed, it retries with the same runner name and Nomad idempotency token. A failed JIT deletion also reserves a slot until cleanup succeeds. Reconciliation retries deletion every 30 seconds. The startup sweep handles leftovers after restart.
+- **No runner job retries.** A JIT config is single-use, so runner jobs must not restart or reschedule. If an allocation ends before its runner completes a job (VM crash, failed boot, OOM kill), narc removes the runner registration from GitHub.
 - **Max duration.** The first observed JobStarted starts the job timer. Time waiting for work counts only towards `idle_timeout`. A restarted controller cannot tell whether an adopted listener already has a job. Until it observes a start or completion, it allows the later of the original idle deadline and one full job budget from adoption. Repeated restarts can extend this grace period.
 - **Stateless.** On startup narc adopts live dispatched children of its runner jobs, sweeps JIT config variables that have no live child, and reconciles against GitHub's statistics. Jobs queue at GitHub while narc is down; running runners are unaffected.
 - **Scale set lifecycle.** On startup narc creates or updates every configured scale set, and deletes scale sets *it created* that are no longer configured. By default it records what it created in the Nomad Variable `narc/state`, because the scale set API can't list or tag them. Scale sets narc didn't create are never deleted.
@@ -112,7 +113,7 @@ TOML. A full example with comments is in [`examples/narc.toml`](examples/narc.to
 
 | Key | Default | |
 |---|---|---|
-| `listen` | `:9090` | Address for `/metrics` and `/healthz`. |
+| `listen` | `:9090` | Address for `/metrics`, `/healthz` and `/drained`. |
 | `nomad.namespace` | `default` | Namespace of the runner jobs. Address and token come from `NOMAD_ADDR`/`NOMAD_TOKEN` (workload identity). |
 | `nomad.state_variable` | `narc/state` | Variable recording the scale sets narc created. |
 | `target.url` | required | `https://github.com/<org>` or `https://github.com/<owner>/<repo>`. GHES URLs work too. |
@@ -173,6 +174,7 @@ Any image that boots under KVM, reads a NoCloud seed (or mounts the `CIDATA` dis
 - `/metrics` (Prometheus):
   - `narc_runners{target,scaleset,state}`: live runners: `starting`, `idle` (booted, waiting) and `busy`
   - `narc_github_assigned_jobs`, `narc_github_running_jobs`: from GitHub's statistics
+  - `narc_jit_cleanup_pending` counts registrations awaiting deletion per scale set.
   - `narc_dispatch_failures_total`
   - `narc_boot_to_job_start_seconds`: dispatch to job start
   - `narc_runner_deregistrations_total`: runners removed because their allocation ended without completing a job
@@ -180,6 +182,13 @@ Any image that boots under KVM, reads a NoCloud seed (or mounts the `CIDATA` dis
 - `/healthz`: 200 once every scale set has an active message session, otherwise 503.
 - JSON logs on stdout.
 - An example Grafana dashboard for the metrics above: [`examples/grafana-dashboard.json`](examples/grafana-dashboard.json). Import it and pick a Prometheus data source; it filters by target and scale set.
+
+## Planned maintenance
+
+1. Send `SIGUSR1` to the running controller. The signal applies to every scale set for the lifetime of this process. No HTTP request can start a drain.
+2. Keep the controller running. It stops acquiring work and dispatching replacements, advertises zero capacity on subsequent polls and continues processing lifecycle events. Requests already in flight can finish. Existing jobs retain their time limits. After a successful zero-capacity poll and fresh statistics showing no assigned, acquired, busy or running work, it stops idle children. If statistics are unavailable, normal timeouts still apply.
+3. Poll `GET /drained`. HTTP 200 means drain is active and every scale set has zero tracked children, uncertain dispatches and pending JIT deletions. HTTP 503 means keep waiting. A slow reconciliation can also return 503. Check the controller logs and Nomad children before proceeding. The separate `/healthz` check continues to report listener health.
+4. Stop or replace the controller. A new process resumes normal operation. An unexpected restart also clears drain mode. SIGTERM alone requests shutdown without a drain.
 
 ## Testing
 

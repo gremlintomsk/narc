@@ -19,9 +19,14 @@ import (
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 type fakeGitHub struct {
+	stats   *scaleset.RunnerScaleSetStatistic
 	nextID  int
 	removed []int64
 	byName  map[string]int
+}
+
+func (f *fakeGitHub) GetRunnerScaleSetByID(_ context.Context, id int) (*scaleset.RunnerScaleSet, error) {
+	return &scaleset.RunnerScaleSet{ID: id, Statistics: f.stats}, nil
 }
 
 func (f *fakeGitHub) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
@@ -74,7 +79,7 @@ func (f *fakeNomad) ListVars(_ context.Context, prefix string) ([]string, error)
 }
 func (f *fakeNomad) Dispatch(_ context.Context, job string, meta map[string]string) (string, error) {
 	if f.failDispatch {
-		return "", errors.New("boom")
+		return "", errDispatchRejected
 	}
 	f.n++
 	id := fmt.Sprintf("%s/dispatch-%d", job, f.n)

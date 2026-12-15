@@ -21,6 +21,10 @@ var (
 		Name: "narc_github_running_jobs",
 		Help: "Jobs running on the scale set, from GitHub statistics.",
 	}, scaleSetLabels)
+	pendingCleanup = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "narc_jit_cleanup_pending",
+		Help: "JIT registrations waiting for a successful deletion.",
+	}, scaleSetLabels)
 	dispatchFailures = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "narc_dispatch_failures_total",
 		Help: "Failed attempts to start a runner (JIT config, variable write or dispatch).",

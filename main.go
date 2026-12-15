@@ -54,6 +54,22 @@ func run(ctx context.Context, configPath string, log *slog.Logger) error {
 		return fmt.Errorf("nomad client: %w", err)
 	}
 
+	// SIGUSR1 is a one-way drain. Keep serving health checks and processing
+	// completions until the operator explicitly stops or restarts narc.
+	drain := make(chan os.Signal, 1)
+	signal.Notify(drain, syscall.SIGUSR1)
+	defer signal.Stop(drain)
+	var draining atomic.Bool
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-drain:
+			draining.Store(true)
+			log.Info("draining all scale sets")
+		case <-runCtx.Done():
+		}
+	}()
 	var scalers []*Scaler
 	var ready atomic.Pointer[[]*Scaler]
 	srv := &http.Server{Addr: cfg.Listen, Handler: mux(&ready)}
@@ -73,6 +89,9 @@ func run(ctx context.Context, configPath string, log *slog.Logger) error {
 	})
 	if err != nil {
 		return err
+	}
+	for _, s := range scalers {
+		s.draining = &draining
 	}
 	ready.Store(&scalers)
 
@@ -160,12 +179,12 @@ func runScaleSet(ctx context.Context, s *Scaler, gh *scaleset.Client, nomad *nom
 			return fmt.Errorf("message session: %w", err)
 		}
 		defer session.Close(context.WithoutCancel(ctx))
-		l, err := listener.New(session, listener.Config{ScaleSetID: s.ID, MaxRunners: s.Max, Logger: s.log},
+		l, err := listener.New(drainSession{Client: session, scaler: s}, listener.Config{ScaleSetID: s.ID, MaxRunners: s.Max, Logger: s.log},
 			listener.WithMetricsRecorder(statsRecorder{s.Target, s.Name}))
 		if err != nil {
 			return err
 		}
-		s.active.Store(true)
+		s.zeroCapacity.Store(false)
 		defer s.active.Store(false)
 		s.log.Info("listening")
 		return l.Run(ctx, s)
@@ -196,6 +215,14 @@ func retry(ctx context.Context, log *slog.Logger, what string, f func() error) e
 func mux(ready *atomic.Pointer[[]*Scaler]) *http.ServeMux {
 	m := http.NewServeMux()
 	m.Handle("/metrics", promhttp.Handler())
+	m.HandleFunc("GET /drained", func(w http.ResponseWriter, r *http.Request) {
+		ss := ready.Load()
+		if ss == nil || !drained(*ss) {
+			http.Error(w, "not drained", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "drained")
+	})
 	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		ss := ready.Load()
 		if ss == nil {
