@@ -46,6 +46,7 @@ type ScaleSetConfig struct {
 	Labels      []string `toml:"labels"`
 	RunnerGroup string   `toml:"runner_group"`
 	MaxDuration duration `toml:"max_duration"`
+	IdleTimeout duration `toml:"idle_timeout"`
 }
 
 type duration struct{ time.Duration }
@@ -142,6 +143,9 @@ func (c *Config) Validate() error {
 			}
 			if s.Warm < 0 || s.Warm > s.Max {
 				errs = append(errs, fmt.Errorf("%s: warm must be between 0 and max", sw))
+			}
+			if s.IdleTimeout.Duration < 0 {
+				errs = append(errs, fmt.Errorf("%s: idle_timeout must be positive", sw))
 			}
 			if s.MaxDuration.Duration < 0 {
 				errs = append(errs, fmt.Errorf("%s: max_duration must be positive", sw))

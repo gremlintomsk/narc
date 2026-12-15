@@ -22,7 +22,8 @@ max  = 4                            # most runners alive at once
 warm = 1                            # idle runners kept booted; counts towards max
 # labels       = ["nomad-linux"]    # defaults to [name]
 # runner_group = "default"
-# max_duration = "6h15m"            # runners older than this are stopped
+# max_duration = "6h15m"            # from first JobStarted
+# idle_timeout = "6h"               # from dispatch while waiting for work
 
 # Personal-account repos can't have account-wide runners: one target per repo.
 [[target]]

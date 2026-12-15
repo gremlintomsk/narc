@@ -470,3 +470,62 @@ func TestReconcileScaleSets(t *testing.T) {
 		t.Fatalf("owned = %v", owned)
 	}
 }
+
+func TestWarmRunnerHasFullJobBudget(t *testing.T) {
+	ctx := t.Context()
+	n := newFakeNomad()
+	s := newTestScaler(&fakeGitHub{}, n, 1, 1)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	s.HandleDesiredRunnerCount(ctx, 0)
+	r := s.byJob("runner/dispatch-1")
+	now = now.Add(59 * time.Minute)
+	event := &scaleset.JobStarted{RunnerName: r.name, RunnerID: 1}
+	s.HandleJobStarted(ctx, event)
+	now = now.Add(2 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || len(n.stopped) != 0 {
+		t.Fatalf("warm-up counted against job duration: stops=%v err=%v", n.stopped, err)
+	}
+	s.HandleJobStarted(ctx, event) // a replay must not extend the deadline
+	now = now.Add(59 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || !slices.Equal(n.stopped, []string{r.jobID}) {
+		t.Fatalf("missing active job timeout: stops=%v err=%v", n.stopped, err)
+	}
+}
+
+func TestRestartProtectsPossiblyBusyRunner(t *testing.T) {
+	ctx := t.Context()
+	n := newFakeNomad()
+	s := newTestScaler(&fakeGitHub{}, n, 1, 1)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	id := "runner/dispatch-1"
+	n.jobs[id] = &api.JobListStub{ID: id, ParentID: "runner", Status: "running",
+		SubmitTime: now.Add(-70 * time.Minute).UnixNano(), Meta: map[string]string{"runner_name": "nomad-linux-7-0000000a"}}
+	if err := Recover(ctx, n, "runner", []*Scaler{s}, discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(ctx); err != nil || len(n.stopped) != 0 {
+		t.Fatalf("adoption stopped an unknown job: stops=%v err=%v", n.stopped, err)
+	}
+	now = now.Add(61 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || !slices.Equal(n.stopped, []string{id}) {
+		t.Fatalf("missing adoption timeout: stops=%v err=%v", n.stopped, err)
+	}
+}
+
+func TestIdleTimeoutAndCompletionGrace(t *testing.T) {
+	ctx := t.Context()
+	n := newFakeNomad()
+	s := newTestScaler(&fakeGitHub{}, n, 2, 2)
+	s.IdleTimeout = 5 * time.Minute
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	s.HandleDesiredRunnerCount(ctx, 0)
+	done := s.byJob("runner/dispatch-1")
+	s.HandleJobCompleted(ctx, &scaleset.JobCompleted{RunnerName: done.name})
+	now = now.Add(6 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || !slices.Equal(n.stopped, []string{"runner/dispatch-2"}) {
+		t.Fatalf("idle timeout should only stop idle listeners: stops=%v err=%v", n.stopped, err)
+	}
+}

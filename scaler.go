@@ -42,9 +42,9 @@ type runner struct {
 	jobID      string // dispatched Nomad job ID
 	runnerID   int64  // GitHub runner ID; 0 if unknown (adopted on startup)
 	dispatched time.Time
-	adopted    bool
+	adoptedAt  time.Time // a previous listener may have seen JobStarted
 	started    bool      // every task has started: booted, waiting for a job
-	busy       bool      // JobStarted seen
+	jobStarted time.Time // first JobStarted observed by this listener
 	completed  time.Time // JobCompleted seen, so GitHub already removed the runner
 }
 
@@ -59,6 +59,7 @@ type Scaler struct {
 	Job         string
 	Max, Warm   int
 	MaxDuration time.Duration
+	IdleTimeout time.Duration
 
 	gh    GitHub
 	nomad Nomad
@@ -78,8 +79,13 @@ type Scaler struct {
 var _ listener.Scaler = (*Scaler)(nil)
 
 func NewScaler(cfg *ScaleSetConfig, target string, id int, gh GitHub, nomad Nomad, log *slog.Logger) *Scaler {
+	idle := cfg.IdleTimeout.Duration
+	if idle == 0 {
+		idle = cfg.MaxDuration.Duration
+	}
 	return &Scaler{
-		Target: target, Name: cfg.Name, ID: id, Job: cfg.Job,
+		IdleTimeout: idle,
+		Target:      target, Name: cfg.Name, ID: id, Job: cfg.Job,
 		Max: cfg.Max, Warm: cfg.Warm, MaxDuration: cfg.MaxDuration.Duration,
 		gh: gh, nomad: nomad, now: time.Now,
 		log:     log.With("target", target, "scaleset", cfg.Name),
@@ -127,11 +133,11 @@ func (s *Scaler) HandleJobStarted(ctx context.Context, j *scaleset.JobStarted) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.log.Info("job started", "runner", j.RunnerName, "repo", j.OwnerName+"/"+j.RepositoryName, "job", j.JobDisplayName)
-	if r := s.runners[j.RunnerName]; r != nil {
-		r.busy = true
+	if r := s.runners[j.RunnerName]; r != nil && r.jobStarted.IsZero() && r.completed.IsZero() {
+		r.jobStarted = s.now()
 		r.runnerID = int64(j.RunnerID)
-		if !r.adopted {
-			bootToJobStart.WithLabelValues(s.Target, s.Name).Observe(s.now().Sub(r.dispatched).Seconds())
+		if r.adoptedAt.IsZero() {
+			bootToJobStart.WithLabelValues(s.Target, s.Name).Observe(r.jobStarted.Sub(r.dispatched).Seconds())
 		}
 	}
 	s.updateGauge()
@@ -320,7 +326,7 @@ const stuckTimeout = 15 * time.Minute
 func (s *Scaler) jobsStuck() bool {
 	taken := 0
 	for _, r := range s.runners {
-		if r.busy || r.adopted {
+		if !r.jobStarted.IsZero() || !r.adoptedAt.IsZero() {
 			taken++
 		}
 	}
@@ -364,18 +370,11 @@ func (s *Scaler) Reconcile(ctx context.Context) error {
 				continue
 			}
 		}
-		var why string
-		switch {
-		case !r.completed.IsZero() && s.now().Sub(r.completed) > completedGrace:
-			why = "allocation still running after its job completed"
-		case stuck && !r.busy && !r.adopted && s.now().Sub(r.dispatched) > stuckTimeout:
-			why = "jobs waiting but this idle runner hasn't taken one"
-		case s.now().Sub(r.dispatched) > s.MaxDuration:
-			why = "runner exceeded max duration"
-		default:
+		why := s.stopReason(r, stuck)
+		if why == "" {
 			continue
 		}
-		s.log.Warn(why+", stopping", "runner", r.name, "max_duration", s.MaxDuration)
+		s.log.Warn(why+", stopping", "runner", r.name, "max_duration", s.MaxDuration, "idle_timeout", s.IdleTimeout)
 		if err := s.nomad.Stop(ctx, r.jobID); err != nil {
 			s.log.Error("stop runner failed", "runner", r.name, "error", err)
 		}
@@ -383,12 +382,38 @@ func (s *Scaler) Reconcile(ctx context.Context) error {
 	return s.scaleUp(ctx)
 }
 
+// Distinguish an idle listener from an active job. JobStarted may have
+// arrived before a restart. Give an adopted runner a full job budget from
+// adoption unless we subsequently observe its actual start or completion.
+func (s *Scaler) stopReason(r *runner, stuck bool) string {
+	now := s.now()
+	switch {
+	case !r.completed.IsZero():
+		if now.Sub(r.completed) > completedGrace {
+			return "allocation still running after its job completed"
+		}
+	case !r.jobStarted.IsZero():
+		if now.Sub(r.jobStarted) > s.MaxDuration {
+			return "job exceeded max duration"
+		}
+	case !r.adoptedAt.IsZero():
+		if now.Sub(r.adoptedAt) > s.MaxDuration && now.Sub(r.dispatched) > s.IdleTimeout {
+			return "adopted runner exceeded recovery deadline"
+		}
+	case stuck && now.Sub(r.dispatched) > stuckTimeout:
+		return "jobs waiting but this idle runner hasn't taken one"
+	case now.Sub(r.dispatched) > s.IdleTimeout:
+		return "runner exceeded idle timeout"
+	}
+	return ""
+}
+
 // Adopt records a runner dispatched by a previous narc process.
 func (s *Scaler) Adopt(c *api.JobListStub) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	name := c.Meta["runner_name"]
-	s.runners[name] = &runner{name: name, jobID: c.ID, dispatched: time.Unix(0, c.SubmitTime), adopted: true}
+	s.runners[name] = &runner{name: name, jobID: c.ID, dispatched: time.Unix(0, c.SubmitTime), adoptedAt: s.now()}
 	s.log.Info("adopted running runner", "runner", name, "nomad_job", c.ID)
 	s.updateGauge()
 }
@@ -397,7 +422,7 @@ func (s *Scaler) updateGauge() {
 	var starting, idle, busy float64
 	for _, r := range s.runners {
 		switch {
-		case r.busy:
+		case !r.jobStarted.IsZero():
 			busy++
 		case r.started:
 			idle++

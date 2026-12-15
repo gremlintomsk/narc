@@ -19,7 +19,7 @@ GitHub scale set API ──long poll──▶ narc ──dispatch──▶ Nomad
 - **Demand.** For each scale set narc keeps `min(max, assigned jobs + warm)` runners alive. It never scales down: runners exit when their job is done, and warm runners wait for one.
 - **JIT config delivery.** narc writes the JIT config to the Nomad Variable `nomad/jobs/<runner job>/<runner name>` *before* dispatching, with meta `runner_name`. The runner job's template renders it into the VM's cloud-init seed. narc deletes the variable when the allocation ends, or if the dispatch fails. Not sooner: a restarted Nomad agent renders the task's templates again (see the runner job contract).
 - **No retries.** A JIT config is single-use, so runner jobs must not restart or reschedule. If an allocation ends before its runner completes a job (VM crash, failed boot, OOM kill), narc removes the runner registration from GitHub.
-- **Max duration.** narc stops any runner older than `max_duration` (default 6h15m: GitHub's 6 h job limit plus a margin).
+- **Max duration.** The first observed JobStarted starts the job timer. Time waiting for work counts only towards `idle_timeout`. A restarted controller cannot tell whether an adopted listener already has a job. Until it observes a start or completion, it allows the later of the original idle deadline and one full job budget from adoption. Repeated restarts can extend this grace period.
 - **Stateless.** On startup narc adopts live dispatched children of its runner jobs, sweeps JIT config variables that have no live child, and reconciles against GitHub's statistics. Jobs queue at GitHub while narc is down; running runners are unaffected.
 - **Scale set lifecycle.** On startup narc creates or updates every configured scale set, and deletes scale sets *it created* that are no longer configured. It records what it created in the Nomad Variable `narc/state`, because the scale set API can't list or tag them. Scale sets narc didn't create are never deleted.
 
@@ -122,7 +122,8 @@ TOML. A full example with comments is in [`examples/narc.toml`](examples/narc.to
 | `target.scaleset.warm` | `0` | Idle runners kept booted. Counts towards `max`. |
 | `target.scaleset.labels` | `[name]` | Scale set labels. |
 | `target.scaleset.runner_group` | `default` | GitHub runner group. |
-| `target.scaleset.max_duration` | `6h15m` | Runners older than this are stopped. |
+| `target.scaleset.max_duration` | `6h15m` | Maximum runtime from the first observed JobStarted. |
+| `target.scaleset.idle_timeout` | `max_duration` | Maximum time from dispatch to JobStarted, including boot. |
 
 ## Runner job contract
 
