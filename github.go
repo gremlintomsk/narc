@@ -42,18 +42,18 @@ type ScaleSetAPI interface {
 	DeleteRunnerScaleSet(ctx context.Context, id int) error
 }
 
-// reconcileScaleSets makes GitHub match one target's config: it creates or
-// updates every configured scale set and deletes ones narc created earlier
-// that are no longer configured. It returns the configured scale set IDs by
-// name, and the new owned list.
-func reconcileScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, owned []int, log *slog.Logger) (map[string]int, []int, error) {
-	ids := map[string]int{}
+type scaleChange struct {
+	want, have *scaleset.RunnerScaleSet
+}
+
+func preflight(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, strict bool) ([]scaleChange, error) {
+	var plan []scaleChange
 	for _, sc := range t.ScaleSets {
 		groupID := 1 // the default runner group always has ID 1
 		if sc.RunnerGroup != scaleset.DefaultRunnerGroup {
 			g, err := gh.GetRunnerGroupByName(ctx, sc.RunnerGroup)
 			if err != nil {
-				return nil, nil, fmt.Errorf("scale set %s: runner group %s: %w", sc.Name, sc.RunnerGroup, err)
+				return nil, fmt.Errorf("scale set %s: runner group %s: %w", sc.Name, sc.RunnerGroup, err)
 			}
 			groupID = g.ID
 		}
@@ -68,23 +68,36 @@ func reconcileScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, ow
 
 		have, err := gh.GetRunnerScaleSet(ctx, groupID, sc.Name)
 		if err != nil {
-			return nil, nil, fmt.Errorf("scale set %s: get: %w", sc.Name, err)
+			return nil, fmt.Errorf("scale set %s: get: %w", sc.Name, err)
 		}
+		if strict && have != nil && (!sameLabels(have.Labels, want.Labels) || have.RunnerSetting != want.RunnerSetting) {
+			return nil, fmt.Errorf("refusing to change existing scale set %s in on-demand mode", sc.Name)
+		}
+		plan = append(plan, scaleChange{want, have})
+	}
+	return plan, nil
+}
+
+func applyScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, plan []scaleChange, owned []int, log *slog.Logger) (map[string]int, []int, error) {
+	ids := map[string]int{}
+	for _, change := range plan {
+		want, have := change.want, change.have
+		var err error
 		switch {
 		case have == nil:
 			have, err = gh.CreateRunnerScaleSet(ctx, want)
 			if err != nil {
-				return nil, nil, fmt.Errorf("scale set %s: create: %w", sc.Name, err)
+				return nil, nil, fmt.Errorf("scale set %s: create: %w", want.Name, err)
 			}
 			owned = append(owned, have.ID)
-			log.Info("created scale set", "target", t.URL, "scaleset", sc.Name, "id", have.ID)
+			log.Info("created scale set", "target", t.URL, "scaleset", want.Name, "id", have.ID)
 		case !sameLabels(have.Labels, want.Labels) || have.RunnerSetting != want.RunnerSetting:
 			if _, err = gh.UpdateRunnerScaleSet(ctx, have.ID, want); err != nil {
-				return nil, nil, fmt.Errorf("scale set %s: update: %w", sc.Name, err)
+				return nil, nil, fmt.Errorf("scale set %s: update: %w", want.Name, err)
 			}
-			log.Info("updated scale set", "target", t.URL, "scaleset", sc.Name, "id", have.ID)
+			log.Info("updated scale set", "target", t.URL, "scaleset", want.Name, "id", have.ID)
 		}
-		ids[sc.Name] = have.ID
+		ids[want.Name] = have.ID
 	}
 
 	configured := map[int]bool{}
@@ -93,7 +106,7 @@ func reconcileScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, ow
 	}
 	var keep []int
 	for _, id := range owned {
-		if configured[id] {
+		if configured[id] || !t.AllowDelete {
 			if !slices.Contains(keep, id) {
 				keep = append(keep, id)
 			}

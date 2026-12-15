@@ -141,11 +141,25 @@ func (n *nomadClient) Stop(ctx context.Context, jobID string) error {
 // CheckRunnerJob fetches a runner job, checks it against the runner job
 // contract and returns its poststop tasks.
 func (n *nomadClient) CheckRunnerJob(ctx context.Context, job string) ([]string, error) {
+	return n.checkParent(ctx, job, nil)
+}
+func (n *nomadClient) checkParent(ctx context.Context, job string, cfg *JITConfig) ([]string, error) {
 	j, _, err := n.c.Jobs().Info(job, n.q(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("read runner job %s: %w", job, err)
 	}
-	return poststopTasks(j), checkRunnerJob(j)
+	if err := checkRunnerJob(j); err != nil {
+		return nil, err
+	}
+	if cfg == nil && slices.Contains(j.ParameterizedJob.MetaRequired, "narc_tls") {
+		return nil, fmt.Errorf("parent %s requires [jit] mode", job)
+	}
+	if cfg != nil {
+		if err := checkJITParent(j, cfg); err != nil {
+			return nil, fmt.Errorf("JIT parent %s: %w", job, err)
+		}
+	}
+	return poststopTasks(j), nil
 }
 
 func poststopTasks(j *api.Job) (names []string) {
@@ -274,4 +288,21 @@ func (n *nomadClient) WriteOwned(ctx context.Context, path string, owned map[str
 
 func isNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "404")
+}
+
+func checkJITParent(job *api.Job, cfg *JITConfig) error {
+	if !slices.Contains(job.ParameterizedJob.MetaRequired, "narc_tls") || len(job.TaskGroups) != 1 || deref(job.TaskGroups[0].Count) != 1 {
+		return errors.New("require narc_tls and exactly one allocation")
+	}
+	for _, task := range job.TaskGroups[0].Tasks {
+		if task.Name != jitTask || task.Lifecycle == nil || task.Lifecycle.Hook != "prestart" || !task.Lifecycle.Sidecar {
+			continue
+		}
+		for _, id := range task.Identities {
+			if id.Name == "narc" && slices.Equal(id.Audience, []string{cfg.Audience}) && id.File && !id.Env && id.Filepath == "secrets/jit.jwt" && id.TTL > 0 && id.TTL <= 10*time.Minute {
+				return nil
+			}
+		}
+	}
+	return errors.New("missing prestart sidecar with a dedicated JIT identity")
 }

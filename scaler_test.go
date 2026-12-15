@@ -454,7 +454,19 @@ func TestReconcileScaleSets(t *testing.T) {
 		{Name: "new", Labels: []string{"new"}, RunnerGroup: "ci"},
 	}}
 	// 1 is owned and configured; 50 is owned and gone from config; 2 was never ours.
-	ids, owned, err := reconcileScaleSets(t.Context(), gh, tc, []int{1, 50}, discard)
+	if _, err := preflight(t.Context(), gh, tc, true); err == nil || gh.next != 0 || len(gh.updated) > 0 {
+		t.Fatal("preflight accepted drift or mutated scale sets")
+	}
+	plan, err := preflight(t.Context(), gh, tc, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, keep, err := applyScaleSets(t.Context(), gh, tc, nil, []int{50}, discard)
+	if err != nil || len(gh.deleted) != 0 || !slices.Equal(keep, []int{50}) {
+		t.Fatal("implicit deletion")
+	}
+	tc.AllowDelete = true
+	ids, owned, err := applyScaleSets(t.Context(), gh, tc, plan, []int{1, 50}, discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,7 +482,7 @@ func TestReconcileScaleSets(t *testing.T) {
 
 	// A failed delete stays owned so the next startup retries it.
 	gh = &fakeScaleSets{existing: map[string]*scaleset.RunnerScaleSet{}, deleteErr: errors.New("runners still attached")}
-	_, owned, _ = reconcileScaleSets(t.Context(), gh, &TargetConfig{}, []int{50}, discard)
+	_, owned, _ = applyScaleSets(t.Context(), gh, &TargetConfig{AllowDelete: true}, nil, []int{50}, discard)
 	if !slices.Equal(owned, []int{50}) {
 		t.Fatalf("owned = %v", owned)
 	}
