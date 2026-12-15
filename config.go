@@ -15,6 +15,7 @@ const defaultMaxDuration = 6*time.Hour + 15*time.Minute
 type Config struct {
 	Listen  string          `toml:"listen"`
 	Nomad   NomadConfig     `toml:"nomad"`
+	Vault   *VaultConfig    `toml:"vault"`
 	Targets []*TargetConfig `toml:"target"`
 }
 
@@ -96,6 +97,14 @@ func (c *Config) defaults() {
 
 func (c *Config) Validate() error {
 	var errs []error
+	if c.Vault != nil {
+		if err := c.Vault.validate(); err != nil {
+			errs = append(errs, err)
+		}
+		if !validVaultPath(c.Nomad.StateVariable) || strings.HasPrefix(c.Nomad.StateVariable, "nomad/jobs/") {
+			errs = append(errs, errors.New("invalid Vault state_variable path"))
+		}
+	}
 	if len(c.Targets) == 0 {
 		errs = append(errs, errors.New("at least one [[target]] is required"))
 	}
@@ -128,6 +137,9 @@ func (c *Config) Validate() error {
 		names := map[string]bool{}
 		for j, s := range t.ScaleSets {
 			sw := fmt.Sprintf("%s scaleset[%d] (%s)", where, j, s.Name)
+			if c.Vault != nil && (!vaultComponent(s.Name) || !vaultComponent(s.Job)) {
+				errs = append(errs, fmt.Errorf("%s: name and job must be single safe Vault path components", sw))
+			}
 			if s.Name == "" {
 				errs = append(errs, fmt.Errorf("%s: name is required", sw))
 			}

@@ -7,6 +7,14 @@ listen = ":9090"                    # /metrics and /healthz
 namespace = "default"               # address and token come from workload identity
 # state_variable = "narc/state"     # where narc records the scale sets it created
 
+# Optional KV v2 backend for JIT and ownership. See VAULT.md for roles
+# and the matching runner template. All four settings are required together.
+# [vault]
+# address = "https://vault.example.com:8200"
+# mount = "kv"
+# prefix = "ci/runners"
+# token_file = "/secrets/vault_token"
+
 # An org: one scale set serves every repo in it.
 [[target]]
 url = "https://github.com/3ft9"

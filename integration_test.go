@@ -144,7 +144,7 @@ func startNomad(t *testing.T) (n *nomadClient, restart func()) {
 		t.Fatal(err)
 	}
 	t.Setenv("NOMAD_TOKEN", tok.SecretID)
-	n, err = newNomadClient("default")
+	n, err = newNomadClient("default", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

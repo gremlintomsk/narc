@@ -49,7 +49,7 @@ func run(ctx context.Context, configPath string, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	nomad, err := newNomadClient(cfg.Nomad.Namespace)
+	nomad, err := newNomadClient(cfg.Nomad.Namespace, cfg.Vault)
 	if err != nil {
 		return fmt.Errorf("nomad client: %w", err)
 	}

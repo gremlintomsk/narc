@@ -17,36 +17,62 @@ import (
 // from the environment (NOMAD_ADDR, NOMAD_TOKEN), which workload identity
 // provides via the task API socket.
 type nomadClient struct {
+	*nomadAPI
+	variableStore
+}
+
+type variableStore interface {
+	PutVar(context.Context, string, map[string]string) error
+	DeleteVar(context.Context, string) error
+	ListVars(context.Context, string) ([]string, error)
+	// Only the ownership record is read by the controller.
+	ReadVar(context.Context, string) (map[string]string, error)
+}
+
+type nomadVariables struct{ *nomadAPI }
+
+type nomadAPI struct {
 	c  *api.Client
 	ns string
 }
 
-func newNomadClient(namespace string) (*nomadClient, error) {
+func newNomadClient(namespace string, vault *VaultConfig) (*nomadClient, error) {
 	cfg := api.DefaultConfig()
 	cfg.Namespace = namespace
 	c, err := api.NewClient(cfg)
-	return &nomadClient{c: c, ns: namespace}, err
+	if err != nil {
+		return nil, err
+	}
+	n := &nomadAPI{c: c, ns: namespace}
+	var store variableStore = nomadVariables{n}
+	if vault != nil {
+		if err := vault.validate(); err != nil {
+			return nil, err
+		}
+		store = newVaultStore(*vault)
+	}
+	return &nomadClient{n, store}, nil
 }
 
-func (n *nomadClient) q(ctx context.Context) *api.QueryOptions {
+func (n *nomadAPI) q(ctx context.Context) *api.QueryOptions {
 	return (&api.QueryOptions{Namespace: n.ns}).WithContext(ctx)
 }
 
-func (n *nomadClient) w(ctx context.Context) *api.WriteOptions {
+func (n *nomadAPI) w(ctx context.Context) *api.WriteOptions {
 	return (&api.WriteOptions{Namespace: n.ns}).WithContext(ctx)
 }
 
-func (n *nomadClient) PutVar(ctx context.Context, path string, items map[string]string) error {
+func (n nomadVariables) PutVar(ctx context.Context, path string, items map[string]string) error {
 	_, _, err := n.c.Variables().Create(&api.Variable{Namespace: n.ns, Path: path, Items: items}, n.w(ctx))
 	return err
 }
 
-func (n *nomadClient) DeleteVar(ctx context.Context, path string) error {
+func (n nomadVariables) DeleteVar(ctx context.Context, path string) error {
 	_, err := n.c.Variables().Delete(path, n.w(ctx))
 	return err
 }
 
-func (n *nomadClient) ListVars(ctx context.Context, prefix string) ([]string, error) {
+func (n nomadVariables) ListVars(ctx context.Context, prefix string) ([]string, error) {
 	vs, _, err := n.c.Variables().PrefixList(prefix, n.q(ctx))
 	var paths []string
 	for _, v := range vs {
@@ -197,18 +223,31 @@ func (n *nomadClient) watch(ctx context.Context, scalers []*Scaler) error {
 	return errors.New("stream closed")
 }
 
-// Owned scale sets are recorded in a Nomad Variable as {target URL: [IDs]},
-// because the scale set API has no way to list or tag them.
-func (n *nomadClient) ReadOwned(ctx context.Context, path string) (map[string][]int, error) {
-	owned := map[string][]int{}
+func (n nomadVariables) ReadVar(ctx context.Context, path string) (map[string]string, error) {
 	v, _, err := n.c.Variables().Read(path, n.q(ctx))
 	if errors.Is(err, api.ErrVariablePathNotFound) {
-		return owned, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return owned, json.Unmarshal([]byte(v.Items["owned"]), &owned)
+	return v.Items, nil
+}
+
+// The scale set API has no way to list or tag owned sets.
+func (n *nomadClient) ReadOwned(ctx context.Context, path string) (map[string][]int, error) {
+	owned := map[string][]int{}
+	items, err := n.ReadVar(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		return owned, nil
+	}
+	if err := json.Unmarshal([]byte(items["owned"]), &owned); err != nil || owned == nil {
+		return nil, errors.New("invalid scale set ownership record")
+	}
+	return owned, nil
 }
 
 func (n *nomadClient) WriteOwned(ctx context.Context, path string, owned map[string][]int) error {
