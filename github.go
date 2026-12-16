@@ -2,23 +2,37 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 
 	"github.com/actions/scaleset"
+	"github.com/hashicorp/go-retryablehttp"
 )
 
 var version = "dev"
 
-func newGitHubClient(t *TargetConfig) (*scaleset.Client, error) {
+// Keep the default SDK retry policy for reads, reconciliation and sessions.
+// Only the dedicated client may generate single-use runner registrations.
+type githubClient struct {
+	*scaleset.Client
+	jit *scaleset.Client
+}
+
+func (c *githubClient) GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, id int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	return c.jit.GenerateJitRunnerConfig(ctx, setting, id)
+}
+
+func newGitHubClient(t *TargetConfig) (*githubClient, error) {
 	info := scaleset.SystemInfo{System: "narc", Version: version, Subsystem: "narc"}
 	if t.Auth.TokenFile != "" {
 		token, err := readSecretFile(t.Auth.TokenFile)
 		if err != nil {
 			return nil, err
 		}
-		return scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+		return githubClients(scaleset.NewClientWithPersonalAccessToken, scaleset.NewClientWithPersonalAccessTokenConfig{
 			GitHubConfigURL: t.URL, PersonalAccessToken: token, SystemInfo: info,
 		})
 	}
@@ -26,11 +40,32 @@ func newGitHubClient(t *TargetConfig) (*scaleset.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+	return githubClients(scaleset.NewClientWithGitHubApp, scaleset.ClientWithGitHubAppConfig{
 		GitHubConfigURL: t.URL,
 		GitHubAppAuth:   scaleset.GitHubAppAuth{ClientID: t.Auth.AppClientID, InstallationID: t.Auth.InstallationID, PrivateKey: key},
 		SystemInfo:      info,
 	})
+}
+
+func githubClients[T any](newClient func(T, ...scaleset.HTTPOption) (*scaleset.Client, error), cfg T) (*githubClient, error) {
+	client, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// GitHub may have created the runner before a 5xx or a lost response.
+	// The SDK replaces CheckRetry during token refresh, so cap attempts here.
+	once := retryablehttp.NewClient()
+	once.RetryMax = 0
+	once.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		// Returning ErrUseLastResponse would let the outer SDK client follow a 307/308.
+		return errors.New("refusing redirect on JIT client")
+	}
+	jit, err := newClient(cfg, scaleset.WithRetryableHTTPClint(once))
+	if err != nil {
+		return nil, err
+	}
+	return &githubClient{Client: client, jit: jit}, nil
 }
 
 // ScaleSetAPI is the subset of *scaleset.Client used for reconciliation.
@@ -42,18 +77,18 @@ type ScaleSetAPI interface {
 	DeleteRunnerScaleSet(ctx context.Context, id int) error
 }
 
-// reconcileScaleSets makes GitHub match one target's config: it creates or
-// updates every configured scale set and deletes ones narc created earlier
-// that are no longer configured. It returns the configured scale set IDs by
-// name, and the new owned list.
-func reconcileScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, owned []int, log *slog.Logger) (map[string]int, []int, error) {
-	ids := map[string]int{}
+type scaleChange struct {
+	want, have *scaleset.RunnerScaleSet
+}
+
+func preflight(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, strict bool) ([]scaleChange, error) {
+	var plan []scaleChange
 	for _, sc := range t.ScaleSets {
 		groupID := 1 // the default runner group always has ID 1
 		if sc.RunnerGroup != scaleset.DefaultRunnerGroup {
 			g, err := gh.GetRunnerGroupByName(ctx, sc.RunnerGroup)
 			if err != nil {
-				return nil, nil, fmt.Errorf("scale set %s: runner group %s: %w", sc.Name, sc.RunnerGroup, err)
+				return nil, fmt.Errorf("scale set %s: runner group %s: %w", sc.Name, sc.RunnerGroup, err)
 			}
 			groupID = g.ID
 		}
@@ -68,23 +103,36 @@ func reconcileScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, ow
 
 		have, err := gh.GetRunnerScaleSet(ctx, groupID, sc.Name)
 		if err != nil {
-			return nil, nil, fmt.Errorf("scale set %s: get: %w", sc.Name, err)
+			return nil, fmt.Errorf("scale set %s: get: %w", sc.Name, err)
 		}
+		if strict && have != nil && (!sameLabels(have.Labels, want.Labels) || have.RunnerSetting != want.RunnerSetting) {
+			return nil, fmt.Errorf("refusing to change existing scale set %s in on-demand mode", sc.Name)
+		}
+		plan = append(plan, scaleChange{want, have})
+	}
+	return plan, nil
+}
+
+func applyScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, plan []scaleChange, owned []int, log *slog.Logger) (map[string]int, []int, error) {
+	ids := map[string]int{}
+	for _, change := range plan {
+		want, have := change.want, change.have
+		var err error
 		switch {
 		case have == nil:
 			have, err = gh.CreateRunnerScaleSet(ctx, want)
 			if err != nil {
-				return nil, nil, fmt.Errorf("scale set %s: create: %w", sc.Name, err)
+				return nil, nil, fmt.Errorf("scale set %s: create: %w", want.Name, err)
 			}
 			owned = append(owned, have.ID)
-			log.Info("created scale set", "target", t.URL, "scaleset", sc.Name, "id", have.ID)
+			log.Info("created scale set", "target", t.URL, "scaleset", want.Name, "id", have.ID)
 		case !sameLabels(have.Labels, want.Labels) || have.RunnerSetting != want.RunnerSetting:
 			if _, err = gh.UpdateRunnerScaleSet(ctx, have.ID, want); err != nil {
-				return nil, nil, fmt.Errorf("scale set %s: update: %w", sc.Name, err)
+				return nil, nil, fmt.Errorf("scale set %s: update: %w", want.Name, err)
 			}
-			log.Info("updated scale set", "target", t.URL, "scaleset", sc.Name, "id", have.ID)
+			log.Info("updated scale set", "target", t.URL, "scaleset", want.Name, "id", have.ID)
 		}
-		ids[sc.Name] = have.ID
+		ids[want.Name] = have.ID
 	}
 
 	configured := map[int]bool{}
@@ -93,7 +141,7 @@ func reconcileScaleSets(ctx context.Context, gh ScaleSetAPI, t *TargetConfig, ow
 	}
 	var keep []int
 	for _, id := range owned {
-		if configured[id] {
+		if configured[id] || !t.AllowDelete {
 			if !slices.Contains(keep, id) {
 				keep = append(keep, id)
 			}

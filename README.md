@@ -17,11 +17,13 @@ GitHub scale set API ──long poll──▶ narc ──dispatch──▶ Nomad
 
 - **One scale set per runner shape.** A workflow's `runs-on` picks a scale set by name, and each scale set dispatches one Nomad job. Constraints, resources, image and driver live in that job. JIT runners aren't bound to a job, so per-job placement from labels isn't possible.
 - **Demand.** For each scale set narc keeps `min(max, assigned jobs + warm)` runners alive. It never scales down: runners exit when their job is done, and warm runners wait for one.
-- **JIT config delivery.** narc writes the JIT config to the Nomad Variable `nomad/jobs/<runner job>/<runner name>` *before* dispatching, with meta `runner_name`. The runner job's template renders it into the VM's cloud-init seed. narc deletes the variable when the allocation ends, or if the dispatch fails. Not sooner: a restarted Nomad agent renders the task's templates again (see the runner job contract).
-- **No retries.** A JIT config is single-use, so runner jobs must not restart or reschedule. If an allocation ends before its runner completes a job (VM crash, failed boot, OOM kill), narc removes the runner registration from GitHub.
-- **Max duration.** narc stops any runner older than `max_duration` (default 6h15m: GitHub's 6 h job limit plus a margin).
+- **On-demand registration.** With [the optional HTTPS broker](JIT.md), a prestart helper exchanges a dedicated workload identity for one JIT registration. Only a signed dispatch receipt and a spent flag go into Nomad Variables.
+- **JIT config delivery.** By default narc writes the JIT config to the Nomad Variable `nomad/jobs/<runner job>/<runner name>` *before* dispatching, with meta `runner_name`. The runner job's template renders it into the VM's cloud-init seed. narc deletes the variable when the allocation ends or Nomad rejects dispatch. Not sooner: a restarted Nomad agent renders the task's templates again (see the runner job contract).
+- **Dispatch recovery.** Refills require a live listener session. If the dispatch response is lost, the slot and JIT registration remain reserved. The controller checks the parent’s children on reconciliation. If the child is still absent after one minute and capacity is needed, it retries with the same runner name and Nomad idempotency token. A failed JIT deletion also reserves a slot until cleanup succeeds. Reconciliation retries deletion every 30 seconds. The startup sweep handles leftovers after restart.
+- **No runner job retries.** A JIT config is single-use, so runner jobs must not restart or reschedule. If an allocation ends before its runner completes a job (VM crash, failed boot, OOM kill), narc removes the runner registration from GitHub.
+- **Max duration.** The first observed JobStarted starts the job timer. Time waiting for work counts only towards `idle_timeout`. A restarted controller cannot tell whether an adopted listener already has a job. Until it observes a start or completion, it allows the later of the original idle deadline and one full job budget from adoption. Repeated restarts can extend this grace period.
 - **Stateless.** On startup narc adopts live dispatched children of its runner jobs, sweeps JIT config variables that have no live child, and reconciles against GitHub's statistics. Jobs queue at GitHub while narc is down; running runners are unaffected.
-- **Scale set lifecycle.** On startup narc creates or updates every configured scale set, and deletes scale sets *it created* that are no longer configured. It records what it created in the Nomad Variable `narc/state`, because the scale set API can't list or tag them. Scale sets narc didn't create are never deleted.
+- **Scale set lifecycle.** On startup narc checks all parents and targets before GitHub mutations. The storage modes can update existing sets and require explicit `target.allow_delete = true` to remove previously owned sets. On-demand mode refuses changes to existing labels or settings and never deletes sets. By default it records what it created in the Nomad Variable `narc/state`, because the scale set API can't list or tag them. Scale sets narc didn't create are never deleted.
 
 ## Requirements
 
@@ -106,13 +108,16 @@ If the CI that deploys narc (or its runner jobs, or the nodes) runs on narc, a b
 
 ## Configuration
 
+[Vault KV v2](VAULT.md) is an optional backend for JIT configs and scale set ownership. The examples below use the default Nomad Variables backend. See [on-demand JIT](JIT.md) to avoid storing registrations in either backend.
+
 TOML. A full example with comments is in [`examples/narc.toml`](examples/narc.toml).
 
 | Key | Default | |
 |---|---|---|
-| `listen` | `:9090` | Address for `/metrics` and `/healthz`. |
+| `listen` | `:9090` | Address for `/metrics`, `/healthz` and `/drained`. |
 | `nomad.namespace` | `default` | Namespace of the runner jobs. Address and token come from `NOMAD_ADDR`/`NOMAD_TOKEN` (workload identity). |
 | `nomad.state_variable` | `narc/state` | Variable recording the scale sets narc created. |
+| `target.allow_delete` | `false` | Allow pruning previously owned scale sets. Unavailable in on-demand mode. |
 | `target.url` | required | `https://github.com/<org>` or `https://github.com/<owner>/<repo>`. GHES URLs work too. |
 | `target.auth.app_client_id`, `installation_id`, `private_key_file` | | GitHub App credentials. |
 | `target.auth.token_file` | | PAT, instead of an App. |
@@ -122,14 +127,17 @@ TOML. A full example with comments is in [`examples/narc.toml`](examples/narc.to
 | `target.scaleset.warm` | `0` | Idle runners kept booted. Counts towards `max`. |
 | `target.scaleset.labels` | `[name]` | Scale set labels. |
 | `target.scaleset.runner_group` | `default` | GitHub runner group. |
-| `target.scaleset.max_duration` | `6h15m` | Runners older than this are stopped. |
+| `target.scaleset.max_duration` | `6h15m` | Maximum runtime from the first observed JobStarted. |
+| `target.scaleset.idle_timeout` | `max_duration` | Maximum time from dispatch to JobStarted, including boot. |
 
 ## Runner job contract
+
+For the HTTPS broker use the [prestart helper contract](JIT.md) in place of variable delivery below.
 
 narc is driver-agnostic: any job meeting this contract works. A runner job must:
 
 - be a **parameterized batch job** accepting meta `runner_name`, `narc_target` and `narc_scaleset` (the last two tell a restarted narc which scale set owns a runner, since several targets may share a job)
-- render the JIT config from `nomad/jobs/<parent job>/<runner_name>` (key `jitconfig`) with **`change_mode = "noop"`** and a plain `nomadVar`
+- render the JIT config from `nomad/jobs/<parent job>/<runner_name>` (key `jitconfig`) with **`change_mode = "noop"`** and a plain `nomadVar` (or the [Vault template](VAULT.md#runner-template) when configured)
   ```hcl
   {{ with nomadVar (printf "nomad/jobs/%s/%s" (env "NOMAD_JOB_PARENT_ID") (env "NOMAD_META_runner_name")) }}{{ .jitconfig }}{{ end }}
   ```
@@ -160,7 +168,7 @@ Any image that boots under KVM, reads a NoCloud seed (or mounts the `CIDATA` dis
 
 - **Untrusted code runs in a VM.** Each job gets a fresh VM behind a hardware virtualisation boundary, with a copy-on-write disk deleted with the allocation. Nothing persists between jobs. The workload never gets privileges on the node.
 - **Internet egress only.** Runner VMs sit on their own CNI bridge. The nftables rules drop traffic from it to RFC 1918, CGNAT/tailnet (`100.64.0.0/10`), link-local and metadata, loopback, IPv6 ULA and link-local, every node's public addresses, and the node itself. No CI job can reach Nomad, Consul, Vault or anything else in the cluster. Guests use public DNS resolvers.
-- **The JIT config is a credential.** Whoever reads it first can take the runner's job, secrets included. It never appears in dispatch meta or payloads, which anyone with `read-job` can see. It lives in a Nomad Variable until the runner's allocation ends, readable only by the runner job's template (narc can write, list and delete it, not read it). It's also in the task's `secrets/` dir (not exposed by `nomad alloc fs`) and the VM's seed disk. By the time any workflow step runs, it has been used.
+- **The JIT config is a credential.** Whoever reads it first can take the runner's job, secrets included. It never appears in dispatch meta or payloads, which anyone with `read-job` can see. With default storage it lives in a Nomad Variable until the runner's allocation ends, readable only by the runner job's template (narc can write, list and delete it, not read it). It's also in the task's `secrets/` dir (not exposed by `nomad alloc fs`) and the VM's seed disk. By the time any workflow step runs, it has been used.
 - **Least-privilege Nomad access.** narc uses workload identity with no long-lived token. Its policy grants `list-jobs`, `read-job`, `dispatch-job` and `scale-job`, plus variables under the runner jobs' prefixes. narc stops a runner by scaling its dispatched job to 0, not by stopping its allocation: Nomad replaces a stopped allocation whatever the reschedule policy, and the replacement would wait forever for a JIT config narc has already deleted. It deliberately doesn't grant `submit-job`, which would let a compromised narc register arbitrary jobs.
 - **Sibling visibility.** Each dispatch of a runner job could technically read every sibling's variable, but only through its template, which the jobspec controls. The guest has no Nomad token.
 - **Untrusted pull requests.** The VM boundary protects the cluster, not your secrets. GitHub's usual rules about running workflows from forks still apply.
@@ -170,13 +178,21 @@ Any image that boots under KVM, reads a NoCloud seed (or mounts the `CIDATA` dis
 - `/metrics` (Prometheus):
   - `narc_runners{target,scaleset,state}`: live runners: `starting`, `idle` (booted, waiting) and `busy`
   - `narc_github_assigned_jobs`, `narc_github_running_jobs`: from GitHub's statistics
+  - `narc_jit_cleanup_pending` counts registrations awaiting deletion per scale set.
   - `narc_dispatch_failures_total`
   - `narc_boot_to_job_start_seconds`: dispatch to job start
   - `narc_runner_deregistrations_total`: runners removed because their allocation ended without completing a job
   - `narc_variable_sweeps_total`: orphaned JIT config variables removed on startup
-- `/healthz`: 200 once every scale set has an active message session, otherwise 503.
+- `/healthz`: 200 once every scale set has an active message session. In on-demand mode each warm pool also needs a first delivery or recovered issuance. Otherwise 503.
 - JSON logs on stdout.
 - An example Grafana dashboard for the metrics above: [`examples/grafana-dashboard.json`](examples/grafana-dashboard.json). Import it and pick a Prometheus data source; it filters by target and scale set.
+
+## Planned maintenance
+
+1. Send `SIGUSR1` to the running controller. The signal applies to every scale set for the lifetime of this process. No HTTP request can start a drain.
+2. Keep the controller running. It stops acquiring work and dispatching replacements, advertises zero capacity on subsequent polls and continues processing lifecycle events. Requests already in flight can finish. Existing jobs retain their time limits. After a successful zero-capacity poll and fresh statistics showing no assigned, acquired, busy or running work, it stops idle children. If statistics are unavailable, normal timeouts still apply.
+3. Poll `GET /drained`. HTTP 200 means drain is active and every scale set has zero tracked children, uncertain dispatches and pending JIT deletions. HTTP 503 means keep waiting. A slow reconciliation can also return 503. Check the controller logs and Nomad children before proceeding. The separate `/healthz` check continues to report listener health.
+4. Stop or replace the controller. A new process resumes normal operation. An unexpected restart also clears drain mode. SIGTERM alone requests shutdown without a drain.
 
 ## Testing
 

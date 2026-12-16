@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -21,6 +23,7 @@ import (
 
 // GitHub is the subset of *scaleset.Client the scaler uses.
 type GitHub interface {
+	GetRunnerScaleSetByID(context.Context, int) (*scaleset.RunnerScaleSet, error)
 	GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, scaleSetID int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
 	GetRunnerByName(ctx context.Context, name string) (*scaleset.RunnerReference, error)
 	RemoveRunner(ctx context.Context, runnerID int64) error
@@ -39,12 +42,13 @@ type Nomad interface {
 
 type runner struct {
 	name       string
-	jobID      string // dispatched Nomad job ID
+	issued     bool
+	jobID      string // empty while the outcome of dispatch is unknown
 	runnerID   int64  // GitHub runner ID; 0 if unknown (adopted on startup)
 	dispatched time.Time
-	adopted    bool
+	adoptedAt  time.Time // a previous listener may have seen JobStarted
 	started    bool      // every task has started: booted, waiting for a job
-	busy       bool      // JobStarted seen
+	jobStarted time.Time // first JobStarted observed by this listener
 	completed  time.Time // JobCompleted seen, so GitHub already removed the runner
 }
 
@@ -59,18 +63,24 @@ type Scaler struct {
 	Job         string
 	Max, Warm   int
 	MaxDuration time.Duration
+	IdleTimeout time.Duration
 
+	jit   *broker
 	gh    GitHub
 	nomad Nomad
 	log   *slog.Logger
 	now   func() time.Time
 
-	active atomic.Bool // has a live message session
+	jitReady     atomic.Bool  // a warm pool delivered its first registration or recovered one
+	active       atomic.Bool  // has a live message session
+	draining     *atomic.Bool // shared across all scale sets of this process
+	zeroCapacity atomic.Bool  // observed a successful drain poll on this session
 
 	mu       sync.Mutex
 	demand   int
 	runners  map[string]*runner
-	poststop []string // runner job tasks that only start once the runner has ended
+	cleanup  map[string]bool // failed registration record deletions, keyed by runner name
+	poststop []string        // runner job tasks that only start once the runner has ended
 
 	waitingSince time.Time // since when jobs have been waiting; zero if none are
 }
@@ -78,12 +88,19 @@ type Scaler struct {
 var _ listener.Scaler = (*Scaler)(nil)
 
 func NewScaler(cfg *ScaleSetConfig, target string, id int, gh GitHub, nomad Nomad, log *slog.Logger) *Scaler {
+	idle := cfg.IdleTimeout.Duration
+	if idle == 0 {
+		idle = cfg.MaxDuration.Duration
+	}
 	return &Scaler{
-		Target: target, Name: cfg.Name, ID: id, Job: cfg.Job,
+		IdleTimeout: idle,
+		Target:      target, Name: cfg.Name, ID: id, Job: cfg.Job,
 		Max: cfg.Max, Warm: cfg.Warm, MaxDuration: cfg.MaxDuration.Duration,
 		gh: gh, nomad: nomad, now: time.Now,
-		log:     log.With("target", target, "scaleset", cfg.Name),
-		runners: map[string]*runner{},
+		log:      log.With("target", target, "scaleset", cfg.Name),
+		runners:  map[string]*runner{},
+		cleanup:  map[string]bool{},
+		draining: &atomic.Bool{},
 	}
 }
 
@@ -115,6 +132,9 @@ func desired(demand, warm, max int) int { return min(max, demand+warm) }
 func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The listener calls this with validated statistics at session start.
+	// Re-enable refills only when the new demand replaces the old one.
+	s.active.Store(true)
 	s.demand = count
 	if err := s.scaleUp(ctx); err != nil {
 		// Don't kill the session: the next poll (at most ~50s away) retries.
@@ -127,11 +147,11 @@ func (s *Scaler) HandleJobStarted(ctx context.Context, j *scaleset.JobStarted) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.log.Info("job started", "runner", j.RunnerName, "repo", j.OwnerName+"/"+j.RepositoryName, "job", j.JobDisplayName)
-	if r := s.runners[j.RunnerName]; r != nil {
-		r.busy = true
+	if r := s.runners[j.RunnerName]; r != nil && r.jobStarted.IsZero() && r.completed.IsZero() {
+		r.jobStarted = s.now()
 		r.runnerID = int64(j.RunnerID)
-		if !r.adopted {
-			bootToJobStart.WithLabelValues(s.Target, s.Name).Observe(s.now().Sub(r.dispatched).Seconds())
+		if r.adoptedAt.IsZero() {
+			bootToJobStart.WithLabelValues(s.Target, s.Name).Observe(r.jobStarted.Sub(r.dispatched).Seconds())
 		}
 	}
 	s.updateGauge()
@@ -152,7 +172,9 @@ func (s *Scaler) HandleJobCompleted(ctx context.Context, j *scaleset.JobComplete
 
 func (s *Scaler) scaleUp(ctx context.Context) error {
 	defer s.updateGauge()
-	for len(s.runners) < desired(s.demand, s.Warm, s.Max) {
+	// Every refill path goes through here, including events and periodic
+	// reconciliation before the first successful listener session.
+	for s.canDispatch() && len(s.runners)+len(s.cleanup) < desired(s.demand, s.Warm, s.Max) {
 		if err := s.start(ctx); err != nil {
 			dispatchFailures.WithLabelValues(s.Target, s.Name).Inc()
 			return err
@@ -161,16 +183,27 @@ func (s *Scaler) scaleUp(ctx context.Context) error {
 	return nil
 }
 
+func (s *Scaler) canDispatch() bool {
+	return s.active.Load() && !s.draining.Load()
+}
+
 func (s *Scaler) start(ctx context.Context) error {
 	b := make([]byte, 4)
 	rand.Read(b)
 	name := fmt.Sprintf("%s-%d-%s", s.Name, s.ID, hex.EncodeToString(b))
 
+	if s.runners[name] != nil || s.cleanup[name] {
+		return errors.New("runner name collision")
+	}
+	r := &runner{name: name, dispatched: s.now()}
+	if s.jit != nil {
+		s.runners[name] = r
+		return s.dispatch(ctx, r)
+	}
 	jit, err := s.gh.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, s.ID)
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
-	r := &runner{name: name, dispatched: s.now()}
 	if jit.Runner != nil {
 		r.runnerID = int64(jit.Runner.ID)
 	}
@@ -181,15 +214,61 @@ func (s *Scaler) start(ctx context.Context) error {
 		s.deregister(ctx, r)
 		return fmt.Errorf("write variable %s: %w", path, err)
 	}
-	r.jobID, err = s.nomad.Dispatch(ctx, s.Job, map[string]string{"runner_name": name, "narc_target": s.Target, "narc_scaleset": s.Name})
-	if err != nil {
-		s.deleteVar(ctx, r)
-		s.deregister(ctx, r)
-		return fmt.Errorf("dispatch %s: %w", s.Job, err)
-	}
 	s.runners[name] = r
-	s.log.Info("dispatched runner", "runner", name, "nomad_job", r.jobID)
+	return s.dispatch(ctx, r)
+}
+
+func (s *Scaler) dispatch(ctx context.Context, r *runner) error {
+	if !s.canDispatch() {
+		s.finish(ctx, r, "dispatch suspended")
+		return nil
+	}
+	meta := map[string]string{"runner_name": r.name, "narc_target": s.Target, "narc_scaleset": s.Name}
+	if s.jit != nil {
+		meta["narc_tls"] = base64.StdEncoding.EncodeToString(s.jit.cert.Certificate[0])
+	}
+	id, err := s.nomad.Dispatch(ctx, s.Job, meta)
+	if err != nil {
+		if errors.Is(err, errDispatchRejected) {
+			s.finish(ctx, r, "dispatch rejected")
+		}
+		// An ambiguous failure still occupies a slot. Keep the registration
+		// intact until a fresh list tells us what happened to this child.
+		return fmt.Errorf("dispatch %s for %s: %w", s.Job, r.name, err)
+	}
+	r.jobID = id
+	if err := s.recordDispatch(ctx, r); err != nil {
+		return err
+	}
+	s.log.Info("dispatched runner", "runner", r.name, "nomad_job", id)
 	return nil
+}
+
+// Resolve a lost response by identity before retrying with the same
+// idempotency token. Never dispatch a second copy of an observed job.
+func (s *Scaler) resolveDispatch(ctx context.Context, r *runner, children []*api.JobListStub) {
+	for _, c := range children {
+		if c.Meta["runner_name"] == r.name && s.owns(c.Meta) {
+			r.jobID = c.ID
+			if err := s.recordDispatch(ctx, r); err != nil {
+				s.log.Error("cannot record recovered dispatch", "runner", r.name)
+			}
+			s.log.Info("recovered dispatch", "runner", r.name, "nomad_job", c.ID)
+			return
+		}
+	}
+	age := s.now().Sub(r.dispatched)
+	if age < time.Minute {
+		return
+	}
+	if !r.completed.IsZero() || !r.jobStarted.IsZero() || age >= s.IdleTimeout || !s.canDispatch() || len(s.runners) > desired(s.demand, s.Warm, s.Max) {
+		s.finish(ctx, r, "dispatch absent from Nomad")
+		return
+	}
+	if err := s.dispatch(ctx, r); err != nil {
+		dispatchFailures.WithLabelValues(s.Target, s.Name).Inc()
+		s.log.Error("dispatch retry failed", "error", err)
+	}
 }
 
 // Observe applies an allocation update from the event stream. It returns
@@ -265,16 +344,19 @@ func (s *Scaler) byJob(jobID string) *runner {
 // config while the VM may still be reading it.
 func (s *Scaler) finish(ctx context.Context, r *runner, why string) {
 	s.log.Info("runner ended", "runner", r.name, "reason", why, "completed_job", !r.completed.IsZero())
-	s.deleteVar(ctx, r)
-	if r.completed.IsZero() {
+	s.deleteVar(ctx, r.name)
+	if r.completed.IsZero() && (s.jit == nil || r.issued) {
 		s.deregister(ctx, r)
 	}
 	delete(s.runners, r.name)
 }
 
-func (s *Scaler) deleteVar(ctx context.Context, r *runner) {
-	if err := s.nomad.DeleteVar(ctx, varPath(s.Job, r.name)); err != nil {
-		s.log.Error("delete variable failed", "runner", r.name, "error", err)
+func (s *Scaler) deleteVar(ctx context.Context, name string) {
+	if err := s.nomad.DeleteVar(ctx, s.recordPath(name)); err != nil {
+		s.cleanup[name] = true
+		s.log.Error("registration cleanup failed, retrying on reconcile", "runner", name, "error", err)
+	} else {
+		delete(s.cleanup, name)
 	}
 }
 
@@ -320,7 +402,7 @@ const stuckTimeout = 15 * time.Minute
 func (s *Scaler) jobsStuck() bool {
 	taken := 0
 	for _, r := range s.runners {
-		if r.busy || r.adopted {
+		if !r.jobStarted.IsZero() || !r.adoptedAt.IsZero() {
 			taken++
 		}
 	}
@@ -341,6 +423,10 @@ func (s *Scaler) jobsStuck() bool {
 func (s *Scaler) Reconcile(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for name := range s.cleanup {
+		s.deleteVar(ctx, name)
+	}
+	pendingCleanup.WithLabelValues(s.Target, s.Name).Set(float64(len(s.cleanup)))
 	children, err := s.nomad.Children(ctx, s.Job)
 	if err != nil {
 		return err
@@ -349,8 +435,13 @@ func (s *Scaler) Reconcile(ctx context.Context) error {
 	for _, c := range children {
 		status[c.ID] = c.Status
 	}
-	stuck := s.jobsStuck()
+	idleDrain := s.idleDuringDrain(ctx)
+	stuck := !s.draining.Load() && s.jobsStuck()
 	for _, r := range s.runners {
+		if r.jobID == "" {
+			s.resolveDispatch(ctx, r, children)
+			continue // a retry may be newer than this snapshot
+		}
 		if st, ok := status[r.jobID]; !ok || st == "dead" {
 			s.finish(ctx, r, "nomad job gone or dead")
 			continue
@@ -364,18 +455,14 @@ func (s *Scaler) Reconcile(ctx context.Context) error {
 				continue
 			}
 		}
-		var why string
-		switch {
-		case !r.completed.IsZero() && s.now().Sub(r.completed) > completedGrace:
-			why = "allocation still running after its job completed"
-		case stuck && !r.busy && !r.adopted && s.now().Sub(r.dispatched) > stuckTimeout:
-			why = "jobs waiting but this idle runner hasn't taken one"
-		case s.now().Sub(r.dispatched) > s.MaxDuration:
-			why = "runner exceeded max duration"
-		default:
+		why := s.stopReason(r, stuck)
+		if idleDrain && r.jobStarted.IsZero() && r.completed.IsZero() {
+			why = "scale set idle during drain"
+		}
+		if why == "" {
 			continue
 		}
-		s.log.Warn(why+", stopping", "runner", r.name, "max_duration", s.MaxDuration)
+		s.log.Warn(why+", stopping", "runner", r.name, "max_duration", s.MaxDuration, "idle_timeout", s.IdleTimeout)
 		if err := s.nomad.Stop(ctx, r.jobID); err != nil {
 			s.log.Error("stop runner failed", "runner", r.name, "error", err)
 		}
@@ -383,21 +470,53 @@ func (s *Scaler) Reconcile(ctx context.Context) error {
 	return s.scaleUp(ctx)
 }
 
+// Distinguish an idle listener from an active job. JobStarted may have
+// arrived before a restart. Give an adopted runner a full job budget from
+// adoption unless we subsequently observe its actual start or completion.
+func (s *Scaler) stopReason(r *runner, stuck bool) string {
+	now := s.now()
+	budget := s.MaxDuration
+	if s.jit != nil && !r.adoptedAt.IsZero() {
+		// A shorter configuration must not interrupt a job already in flight.
+		budget = max(budget, defaultMaxDuration)
+	}
+	switch {
+	case !r.completed.IsZero():
+		if now.Sub(r.completed) > completedGrace {
+			return "allocation still running after its job completed"
+		}
+	case !r.jobStarted.IsZero():
+		if now.Sub(r.jobStarted) > budget {
+			return "job exceeded max duration"
+		}
+	case !r.adoptedAt.IsZero():
+		if now.Sub(r.adoptedAt) > budget && now.Sub(r.dispatched) > s.IdleTimeout {
+			return "adopted runner exceeded recovery deadline"
+		}
+	case stuck && now.Sub(r.dispatched) > stuckTimeout:
+		return "jobs waiting but this idle runner hasn't taken one"
+	case now.Sub(r.dispatched) > s.IdleTimeout:
+		return "runner exceeded idle timeout"
+	}
+	return ""
+}
+
 // Adopt records a runner dispatched by a previous narc process.
 func (s *Scaler) Adopt(c *api.JobListStub) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	name := c.Meta["runner_name"]
-	s.runners[name] = &runner{name: name, jobID: c.ID, dispatched: time.Unix(0, c.SubmitTime), adopted: true}
+	s.runners[name] = &runner{name: name, jobID: c.ID, dispatched: time.Unix(0, c.SubmitTime), adoptedAt: s.now()}
 	s.log.Info("adopted running runner", "runner", name, "nomad_job", c.ID)
 	s.updateGauge()
 }
 
 func (s *Scaler) updateGauge() {
+	pendingCleanup.WithLabelValues(s.Target, s.Name).Set(float64(len(s.cleanup)))
 	var starting, idle, busy float64
 	for _, r := range s.runners {
 		switch {
-		case r.busy:
+		case !r.jobStarted.IsZero():
 			busy++
 		case r.started:
 			idle++
@@ -439,12 +558,32 @@ func Recover(ctx context.Context, nomad Nomad, job string, scalers []*Scaler, lo
 		var owners []*Scaler
 		for _, s := range scalers {
 			if s.Job == job && s.owns(c.Meta) {
+				if s.jit != nil {
+					id, valid := parseRunnerName(name)
+					if !valid || id != s.ID || !strings.HasPrefix(name, s.Name+"-") || !vaultComponent(name) || s.runners[name] != nil {
+						return fmt.Errorf("invalid or duplicate recovered runner %q", name)
+					}
+				}
 				owners = append(owners, s)
 			}
 		}
 		switch len(owners) {
 		case 1:
-			owners[0].Adopt(c)
+			s := owners[0]
+			s.Adopt(c)
+			if s.jit != nil {
+				r := s.runners[name]
+				n := s.jit.nomad
+				record, _, err := n.c.Variables().Peek(s.recordPath(name), n.q(ctx))
+				if err != nil {
+					return fmt.Errorf("read dispatch record for %s: %w", name, err)
+				}
+				// Never use unverified dispatch metadata to deregister a GitHub runner.
+				if record != nil && record.Items["binding"] == s.receipt(r) && record.Items["spent"] == "true" {
+					r.issued = true
+					s.jitReady.Store(true)
+				}
+			}
 		case 0:
 			log.Warn("live runner belongs to no configured scale set; leaving it to finish", "nomad_job", c.ID, "runner", name)
 		default:
@@ -452,7 +591,16 @@ func Recover(ctx context.Context, nomad Nomad, job string, scalers []*Scaler, lo
 		}
 	}
 
-	prefix := "nomad/jobs/" + job + "/"
+	var prefix string
+	for _, s := range scalers {
+		if s.Job == job {
+			prefix = s.recordPath("")
+			break
+		}
+	}
+	if prefix == "" {
+		return fmt.Errorf("no configured pool for %s", job)
+	}
 	paths, err := nomad.ListVars(ctx, prefix)
 	if err != nil {
 		return fmt.Errorf("list variables under %s: %w", prefix, err)
@@ -466,7 +614,7 @@ func Recover(ctx context.Context, nomad Nomad, job string, scalers []*Scaler, lo
 			return fmt.Errorf("sweep %s: %w", p, err)
 		}
 		variableSweeps.Inc()
-		log.Info("swept orphaned JIT config variable", "path", p)
+		log.Info("swept orphaned runner record", "path", p)
 	}
 	return nil
 }

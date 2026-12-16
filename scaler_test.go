@@ -19,9 +19,14 @@ import (
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 type fakeGitHub struct {
+	stats   *scaleset.RunnerScaleSetStatistic
 	nextID  int
 	removed []int64
 	byName  map[string]int
+}
+
+func (f *fakeGitHub) GetRunnerScaleSetByID(_ context.Context, id int) (*scaleset.RunnerScaleSet, error) {
+	return &scaleset.RunnerScaleSet{ID: id, Statistics: f.stats}, nil
 }
 
 func (f *fakeGitHub) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
@@ -74,7 +79,7 @@ func (f *fakeNomad) ListVars(_ context.Context, prefix string) ([]string, error)
 }
 func (f *fakeNomad) Dispatch(_ context.Context, job string, meta map[string]string) (string, error) {
 	if f.failDispatch {
-		return "", errors.New("boom")
+		return "", errDispatchRejected
 	}
 	f.n++
 	id := fmt.Sprintf("%s/dispatch-%d", job, f.n)
@@ -449,7 +454,19 @@ func TestReconcileScaleSets(t *testing.T) {
 		{Name: "new", Labels: []string{"new"}, RunnerGroup: "ci"},
 	}}
 	// 1 is owned and configured; 50 is owned and gone from config; 2 was never ours.
-	ids, owned, err := reconcileScaleSets(t.Context(), gh, tc, []int{1, 50}, discard)
+	if _, err := preflight(t.Context(), gh, tc, true); err == nil || gh.next != 0 || len(gh.updated) > 0 {
+		t.Fatal("preflight accepted drift or mutated scale sets")
+	}
+	plan, err := preflight(t.Context(), gh, tc, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, keep, err := applyScaleSets(t.Context(), gh, tc, nil, []int{50}, discard)
+	if err != nil || len(gh.deleted) != 0 || !slices.Equal(keep, []int{50}) {
+		t.Fatal("implicit deletion")
+	}
+	tc.AllowDelete = true
+	ids, owned, err := applyScaleSets(t.Context(), gh, tc, plan, []int{1, 50}, discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,8 +482,67 @@ func TestReconcileScaleSets(t *testing.T) {
 
 	// A failed delete stays owned so the next startup retries it.
 	gh = &fakeScaleSets{existing: map[string]*scaleset.RunnerScaleSet{}, deleteErr: errors.New("runners still attached")}
-	_, owned, _ = reconcileScaleSets(t.Context(), gh, &TargetConfig{}, []int{50}, discard)
+	_, owned, _ = applyScaleSets(t.Context(), gh, &TargetConfig{AllowDelete: true}, nil, []int{50}, discard)
 	if !slices.Equal(owned, []int{50}) {
 		t.Fatalf("owned = %v", owned)
+	}
+}
+
+func TestWarmRunnerHasFullJobBudget(t *testing.T) {
+	ctx := t.Context()
+	n := newFakeNomad()
+	s := newTestScaler(&fakeGitHub{}, n, 1, 1)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	s.HandleDesiredRunnerCount(ctx, 0)
+	r := s.byJob("runner/dispatch-1")
+	now = now.Add(59 * time.Minute)
+	event := &scaleset.JobStarted{RunnerName: r.name, RunnerID: 1}
+	s.HandleJobStarted(ctx, event)
+	now = now.Add(2 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || len(n.stopped) != 0 {
+		t.Fatalf("warm-up counted against job duration: stops=%v err=%v", n.stopped, err)
+	}
+	s.HandleJobStarted(ctx, event) // a replay must not extend the deadline
+	now = now.Add(59 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || !slices.Equal(n.stopped, []string{r.jobID}) {
+		t.Fatalf("missing active job timeout: stops=%v err=%v", n.stopped, err)
+	}
+}
+
+func TestRestartProtectsPossiblyBusyRunner(t *testing.T) {
+	ctx := t.Context()
+	n := newFakeNomad()
+	s := newTestScaler(&fakeGitHub{}, n, 1, 1)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	id := "runner/dispatch-1"
+	n.jobs[id] = &api.JobListStub{ID: id, ParentID: "runner", Status: "running",
+		SubmitTime: now.Add(-70 * time.Minute).UnixNano(), Meta: map[string]string{"runner_name": "nomad-linux-7-0000000a"}}
+	if err := Recover(ctx, n, "runner", []*Scaler{s}, discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reconcile(ctx); err != nil || len(n.stopped) != 0 {
+		t.Fatalf("adoption stopped an unknown job: stops=%v err=%v", n.stopped, err)
+	}
+	now = now.Add(61 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || !slices.Equal(n.stopped, []string{id}) {
+		t.Fatalf("missing adoption timeout: stops=%v err=%v", n.stopped, err)
+	}
+}
+
+func TestIdleTimeoutAndCompletionGrace(t *testing.T) {
+	ctx := t.Context()
+	n := newFakeNomad()
+	s := newTestScaler(&fakeGitHub{}, n, 2, 2)
+	s.IdleTimeout = 5 * time.Minute
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	s.HandleDesiredRunnerCount(ctx, 0)
+	done := s.byJob("runner/dispatch-1")
+	s.HandleJobCompleted(ctx, &scaleset.JobCompleted{RunnerName: done.name})
+	now = now.Add(6 * time.Minute)
+	if err := s.Reconcile(ctx); err != nil || !slices.Equal(n.stopped, []string{"runner/dispatch-2"}) {
+		t.Fatalf("idle timeout should only stop idle listeners: stops=%v err=%v", n.stopped, err)
 	}
 }

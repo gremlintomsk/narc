@@ -17,36 +17,62 @@ import (
 // from the environment (NOMAD_ADDR, NOMAD_TOKEN), which workload identity
 // provides via the task API socket.
 type nomadClient struct {
+	*nomadAPI
+	variableStore
+}
+
+type variableStore interface {
+	PutVar(context.Context, string, map[string]string) error
+	DeleteVar(context.Context, string) error
+	ListVars(context.Context, string) ([]string, error)
+	// Only the ownership record is read by the controller.
+	ReadVar(context.Context, string) (map[string]string, error)
+}
+
+type nomadVariables struct{ *nomadAPI }
+
+type nomadAPI struct {
 	c  *api.Client
 	ns string
 }
 
-func newNomadClient(namespace string) (*nomadClient, error) {
+func newNomadClient(namespace string, vault *VaultConfig) (*nomadClient, error) {
 	cfg := api.DefaultConfig()
 	cfg.Namespace = namespace
 	c, err := api.NewClient(cfg)
-	return &nomadClient{c: c, ns: namespace}, err
+	if err != nil {
+		return nil, err
+	}
+	n := &nomadAPI{c: c, ns: namespace}
+	var store variableStore = nomadVariables{n}
+	if vault != nil {
+		if err := vault.validate(); err != nil {
+			return nil, err
+		}
+		store = newVaultStore(*vault)
+	}
+	return &nomadClient{n, store}, nil
 }
 
-func (n *nomadClient) q(ctx context.Context) *api.QueryOptions {
+func (n *nomadAPI) q(ctx context.Context) *api.QueryOptions {
 	return (&api.QueryOptions{Namespace: n.ns}).WithContext(ctx)
 }
 
-func (n *nomadClient) w(ctx context.Context) *api.WriteOptions {
+func (n *nomadAPI) w(ctx context.Context) *api.WriteOptions {
 	return (&api.WriteOptions{Namespace: n.ns}).WithContext(ctx)
 }
 
-func (n *nomadClient) PutVar(ctx context.Context, path string, items map[string]string) error {
+func (n nomadVariables) PutVar(ctx context.Context, path string, items map[string]string) error {
 	_, _, err := n.c.Variables().Create(&api.Variable{Namespace: n.ns, Path: path, Items: items}, n.w(ctx))
 	return err
 }
 
-func (n *nomadClient) DeleteVar(ctx context.Context, path string) error {
+func (n nomadVariables) DeleteVar(ctx context.Context, path string) error {
 	_, err := n.c.Variables().Delete(path, n.w(ctx))
 	return err
 }
 
-func (n *nomadClient) ListVars(ctx context.Context, prefix string) ([]string, error) {
+func (n nomadVariables) ListVars(ctx context.Context, prefix string) ([]string, error) {
 	vs, _, err := n.c.Variables().PrefixList(prefix, n.q(ctx))
 	var paths []string
 	for _, v := range vs {
@@ -55,10 +81,24 @@ func (n *nomadClient) ListVars(ctx context.Context, prefix string) ([]string, er
 	return paths, err
 }
 
+var errDispatchRejected = errors.New("dispatch rejected")
+
 func (n *nomadClient) Dispatch(ctx context.Context, job string, meta map[string]string) (string, error) {
-	resp, _, err := n.c.Jobs().Dispatch(job, meta, nil, "", n.w(ctx))
+	opts := n.w(ctx)
+	opts.IdempotencyToken = meta["runner_name"]
+	resp, _, err := n.c.Jobs().Dispatch(job, meta, nil, "", opts)
 	if err != nil {
+		var response api.UnexpectedResponseError
+		if errors.As(err, &response) {
+			switch response.StatusCode() {
+			case 400, 401, 403, 404, 422:
+				return "", fmt.Errorf("%w: %w", errDispatchRejected, err)
+			}
+		}
 		return "", err
+	}
+	if resp.DispatchedJobID == "" {
+		return "", errors.New("dispatch response missing child ID")
 	}
 	return resp.DispatchedJobID, nil
 }
@@ -101,11 +141,25 @@ func (n *nomadClient) Stop(ctx context.Context, jobID string) error {
 // CheckRunnerJob fetches a runner job, checks it against the runner job
 // contract and returns its poststop tasks.
 func (n *nomadClient) CheckRunnerJob(ctx context.Context, job string) ([]string, error) {
+	return n.checkParent(ctx, job, nil)
+}
+func (n *nomadClient) checkParent(ctx context.Context, job string, cfg *JITConfig) ([]string, error) {
 	j, _, err := n.c.Jobs().Info(job, n.q(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("read runner job %s: %w", job, err)
 	}
-	return poststopTasks(j), checkRunnerJob(j)
+	if err := checkRunnerJob(j); err != nil {
+		return nil, err
+	}
+	if cfg == nil && slices.Contains(j.ParameterizedJob.MetaRequired, "narc_tls") {
+		return nil, fmt.Errorf("parent %s requires [jit] mode", job)
+	}
+	if cfg != nil {
+		if err := checkJITParent(j, cfg); err != nil {
+			return nil, fmt.Errorf("JIT parent %s: %w", job, err)
+		}
+	}
+	return poststopTasks(j), nil
 }
 
 func poststopTasks(j *api.Job) (names []string) {
@@ -197,18 +251,31 @@ func (n *nomadClient) watch(ctx context.Context, scalers []*Scaler) error {
 	return errors.New("stream closed")
 }
 
-// Owned scale sets are recorded in a Nomad Variable as {target URL: [IDs]},
-// because the scale set API has no way to list or tag them.
-func (n *nomadClient) ReadOwned(ctx context.Context, path string) (map[string][]int, error) {
-	owned := map[string][]int{}
+func (n nomadVariables) ReadVar(ctx context.Context, path string) (map[string]string, error) {
 	v, _, err := n.c.Variables().Read(path, n.q(ctx))
 	if errors.Is(err, api.ErrVariablePathNotFound) {
-		return owned, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return owned, json.Unmarshal([]byte(v.Items["owned"]), &owned)
+	return v.Items, nil
+}
+
+// The scale set API has no way to list or tag owned sets.
+func (n *nomadClient) ReadOwned(ctx context.Context, path string) (map[string][]int, error) {
+	owned := map[string][]int{}
+	items, err := n.ReadVar(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		return owned, nil
+	}
+	if err := json.Unmarshal([]byte(items["owned"]), &owned); err != nil || owned == nil {
+		return nil, errors.New("invalid scale set ownership record")
+	}
+	return owned, nil
 }
 
 func (n *nomadClient) WriteOwned(ctx context.Context, path string, owned map[string][]int) error {
@@ -221,4 +288,21 @@ func (n *nomadClient) WriteOwned(ctx context.Context, path string, owned map[str
 
 func isNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "404")
+}
+
+func checkJITParent(job *api.Job, cfg *JITConfig) error {
+	if !slices.Contains(job.ParameterizedJob.MetaRequired, "narc_tls") || len(job.TaskGroups) != 1 || deref(job.TaskGroups[0].Count) != 1 {
+		return errors.New("require narc_tls and exactly one allocation")
+	}
+	for _, task := range job.TaskGroups[0].Tasks {
+		if task.Name != jitTask || task.Lifecycle == nil || task.Lifecycle.Hook != "prestart" || !task.Lifecycle.Sidecar {
+			continue
+		}
+		for _, id := range task.Identities {
+			if id.Name == "narc" && slices.Equal(id.Audience, []string{cfg.Audience}) && id.File && !id.Env && id.Filepath == "secrets/jit.jwt" && id.TTL > 0 && id.TTL <= 10*time.Minute {
+				return nil
+			}
+		}
+	}
+	return errors.New("missing prestart sidecar with a dedicated JIT identity")
 }

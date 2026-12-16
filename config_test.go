@@ -72,3 +72,22 @@ max_duration = "1h"`, ""},
 		})
 	}
 }
+
+func TestIdleTimeoutConfig(t *testing.T) {
+	const base = `
+[[target]]
+url = "https://github.com/o"
+auth = { token_file = "x" }
+[[target.scaleset]]
+name = "a"
+job = "j"
+max = 1
+idle_timeout = `
+	cfg, err := loadString(t, base+`"15m"`)
+	if err != nil || cfg.Targets[0].ScaleSets[0].IdleTimeout.Duration != 15*time.Minute {
+		t.Fatalf("idle timeout: %v", err)
+	}
+	if _, err := loadString(t, base+`"-1m"`); err == nil {
+		t.Fatal("negative idle timeout accepted")
+	}
+}
