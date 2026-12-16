@@ -2,23 +2,37 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 
 	"github.com/actions/scaleset"
+	"github.com/hashicorp/go-retryablehttp"
 )
 
 var version = "dev"
 
-func newGitHubClient(t *TargetConfig) (*scaleset.Client, error) {
+// Keep the default SDK retry policy for reads, reconciliation and sessions.
+// Only the dedicated client may generate single-use runner registrations.
+type githubClient struct {
+	*scaleset.Client
+	jit *scaleset.Client
+}
+
+func (c *githubClient) GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, id int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	return c.jit.GenerateJitRunnerConfig(ctx, setting, id)
+}
+
+func newGitHubClient(t *TargetConfig) (*githubClient, error) {
 	info := scaleset.SystemInfo{System: "narc", Version: version, Subsystem: "narc"}
 	if t.Auth.TokenFile != "" {
 		token, err := readSecretFile(t.Auth.TokenFile)
 		if err != nil {
 			return nil, err
 		}
-		return scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+		return githubClients(scaleset.NewClientWithPersonalAccessToken, scaleset.NewClientWithPersonalAccessTokenConfig{
 			GitHubConfigURL: t.URL, PersonalAccessToken: token, SystemInfo: info,
 		})
 	}
@@ -26,11 +40,32 @@ func newGitHubClient(t *TargetConfig) (*scaleset.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+	return githubClients(scaleset.NewClientWithGitHubApp, scaleset.ClientWithGitHubAppConfig{
 		GitHubConfigURL: t.URL,
 		GitHubAppAuth:   scaleset.GitHubAppAuth{ClientID: t.Auth.AppClientID, InstallationID: t.Auth.InstallationID, PrivateKey: key},
 		SystemInfo:      info,
 	})
+}
+
+func githubClients[T any](newClient func(T, ...scaleset.HTTPOption) (*scaleset.Client, error), cfg T) (*githubClient, error) {
+	client, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// GitHub may have created the runner before a 5xx or a lost response.
+	// The SDK replaces CheckRetry during token refresh, so cap attempts here.
+	once := retryablehttp.NewClient()
+	once.RetryMax = 0
+	once.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		// Returning ErrUseLastResponse would let the outer SDK client follow a 307/308.
+		return errors.New("refusing redirect on JIT client")
+	}
+	jit, err := newClient(cfg, scaleset.WithRetryableHTTPClint(once))
+	if err != nil {
+		return nil, err
+	}
+	return &githubClient{Client: client, jit: jit}, nil
 }
 
 // ScaleSetAPI is the subset of *scaleset.Client used for reconciliation.

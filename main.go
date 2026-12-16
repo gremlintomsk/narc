@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/actions/scaleset"
 	"github.com/actions/scaleset/listener"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -56,7 +55,7 @@ func main() {
 
 type target struct {
 	cfg  *TargetConfig
-	gh   *scaleset.Client
+	gh   *githubClient
 	plan []scaleChange
 }
 
@@ -219,7 +218,7 @@ func setup(ctx context.Context, cfg *Config, nomad *nomadClient, jit *broker, lo
 // runScaleSet keeps a listener running for one scale set. A runner job that
 // breaks the contract stops only its own scale set, and is rechecked on
 // every retry.
-func runScaleSet(ctx context.Context, s *Scaler, gh *scaleset.Client, nomad *nomadClient, log *slog.Logger) {
+func runScaleSet(ctx context.Context, s *Scaler, gh *githubClient, nomad *nomadClient, log *slog.Logger) {
 	owner, _ := os.Hostname()
 	_ = retry(ctx, s.log, "listener", func() error {
 		var cfg *JITConfig
